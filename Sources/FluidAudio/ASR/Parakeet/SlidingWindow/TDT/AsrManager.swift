@@ -1,3 +1,5 @@
+// Changed by Hyatus Living, October 2026: word boosting (see TdtWordBoost.swift).
+
 import AVFoundation
 @preconcurrency import CoreML
 import Foundation
@@ -57,6 +59,14 @@ public actor AsrManager {
         config.seamGapRepairMinGapSeconds
     }
 
+    /// Words the v3 decoder leans toward; see `TdtWordBoost`.
+    public private(set) var wordBoost: TdtWordBoost?
+
+    /// Lean the v3 decoder toward these words from the next transcription on; nil stops it.
+    public func setWordBoost(_ boost: TdtWordBoost?) {
+        wordBoost = boost
+    }
+
     /// Cached vocabulary loaded once during initialization
     internal var vocabulary: [Int: String] = [:]
     /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
@@ -74,8 +84,9 @@ public actor AsrManager {
         AsrModels.optimizedPredictionOptions()
     }()
 
-    public init(config: ASRConfig = .default, models: AsrModels? = nil) {
+    public init(config: ASRConfig = .default, models: AsrModels? = nil, wordBoost: TdtWordBoost? = nil) {
         self.config = config
+        self.wordBoost = wordBoost
 
         if let models {
             self.asrModels = models
@@ -110,7 +121,7 @@ public actor AsrManager {
 
     internal func makeWorkerClone() -> AsrManager? {
         guard let models = asrModels else { return nil }
-        return AsrManager(config: config, models: models)
+        return AsrManager(config: config, models: models, wordBoost: wordBoost)
     }
 
     /// Returns the current transcription progress stream for offline long audio (>240,000 samples / ~15s).
@@ -328,6 +339,7 @@ public actor AsrManager {
                 globalFrameOffset: globalFrameOffset,
                 language: language,
                 vocabulary: vocabulary,
+                wordBoost: wordBoost,
                 punctuationTokenIds: punctuationTokenIds,
                 emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
                 initialTimeIndexOverride: initialTimeIndexOverride

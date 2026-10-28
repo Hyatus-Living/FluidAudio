@@ -1,3 +1,5 @@
+// Changed by Hyatus Living, October 2026: word boosting (see TdtWordBoost.swift).
+
 /// Token-and-Duration Transducer (TDT) Decoder
 ///
 /// This decoder implements NVIDIA's TDT algorithm from the Parakeet model family.
@@ -112,6 +114,7 @@ internal struct TdtDecoderV3: Sendable {
         globalFrameOffset: Int = 0,
         language: Language? = nil,
         vocabulary: [Int: String]? = nil,
+        wordBoost: TdtWordBoost? = nil,
         punctuationTokenIds: Set<Int>? = nil,
         emitTokensAfterGlobalFrame: Int? = nil,
         initialTimeIndexOverride: Int? = nil
@@ -127,7 +130,9 @@ internal struct TdtDecoderV3: Sendable {
         // Script-filtering consumes top-K; skip the extraction when the caller
         // didn't provide a language (default path), so v3 joint runs don't pay
         // for K-length array allocations they'll never use.
-        let needsTopK = language != nil
+        let boost = wordBoost?.isEmpty == false ? wordBoost : nil
+        let needsTopK = language != nil || boost != nil
+        var boosting = BoostProgress()
 
         // Build a stride-aware view so we can access encoder frames without extra copies
         let encoderFrames = try EncoderFrameView(
@@ -226,10 +231,73 @@ internal struct TdtDecoderV3: Sendable {
         let maxSymbolsPerStep = config.tdtConfig.maxSymbolsPerStep  // Usually 5-10
         var tokensProcessedThisChunk = 0  // Track tokens per chunk to prevent runaway decoding
 
+        /// Go back to where a boosted attempt began, and decode its word without boosting.
+        func restore(_ checkpoint: BoostCheckpoint) {
+            timeIndices = checkpoint.timeIndices
+            safeTimeIndices = checkpoint.safeTimeIndices
+            activeMask = checkpoint.activeMask
+            timeIndicesCurrentLabels = checkpoint.timeIndicesCurrentLabels
+            lastEmissionTimestamp = checkpoint.lastEmissionTimestamp
+            emissionsAtThisTimestamp = checkpoint.emissionsAtThisTimestamp
+            tokensProcessedThisChunk = checkpoint.tokensProcessedThisChunk
+            let emitted = hypothesis.ySequence.count - checkpoint.tokenCount
+            hypothesis.ySequence.removeLast(emitted)
+            hypothesis.timestamps.removeLast(emitted)
+            hypothesis.tokenConfidences.removeLast(emitted)
+            hypothesis.tokenDurations.removeLast(emitted)
+            let suppressed = hypothesis.suppressedTokens.count - checkpoint.suppressedCount
+            hypothesis.suppressedTokens.removeLast(suppressed)
+            hypothesis.suppressedTimestamps.removeLast(suppressed)
+            hypothesis.score = checkpoint.score
+            hypothesis.lastToken = checkpoint.lastToken
+            hypothesis.decState = checkpoint.hypothesisState
+            if let saved = checkpoint.decoderState { decoderState = saved }
+            boosting = BoostProgress(word: checkpoint.word, paused: true)
+        }
+
+        /// Boost a non-blank decision. A decision that starts a new word first settles the
+        /// attempt in progress: kept when it spelled a boosted word, otherwise undone (false).
+        func boostDecision(
+            label: inout Int, score: inout Float, decision: TdtJointDecision, stepStart: BoostCheckpoint?
+        ) throws -> Bool {
+            guard let boost, label != config.tdtConfig.blankId else { return true }
+            let changed =
+                !boosting.paused
+                && boost.apply(
+                    label: &label, score: &score, topKIds: decision.topKIds, topKLogits: decision.topKLogits,
+                    vocabulary: vocabulary, blankId: config.tdtConfig.blankId, word: boosting.word)
+            if let attempt = boosting.attempt, boosting.attemptTokens > 0, let piece = vocabulary?[label],
+                TdtWordBoost.advance(boosting.word, piece: piece).startsWord
+            {
+                guard boost.words.contains(boosting.word) else {
+                    restore(attempt)
+                    return false
+                }
+                boosting.attempt = nil
+            }
+            if changed, boosting.attempt == nil, let stepStart {
+                boosting.attempt = try stepStart.holding(hypothesisState: hypothesis.decState, decoderState: decoderState)
+                boosting.attemptTokens = 0
+            }
+            return true
+        }
+
         // ===== MAIN DECODING LOOP =====
         // Process each encoder frame until we've consumed all audio
-        while activeMask {
+        frames: while activeMask {
             try Task.checkCancellation()
+            // Where a boosted attempt starting in this step goes back to. The decoder's LSTM
+            // state changes in place only when a token is emitted, after the decision.
+            let stepStart =
+                boost == nil || decoderState.predictorOutput == nil
+                ? nil
+                : BoostCheckpoint(
+                    timeIndices: timeIndices, safeTimeIndices: safeTimeIndices, activeMask: activeMask,
+                    timeIndicesCurrentLabels: timeIndicesCurrentLabels, lastEmissionTimestamp: lastEmissionTimestamp,
+                    emissionsAtThisTimestamp: emissionsAtThisTimestamp,
+                    tokensProcessedThisChunk: tokensProcessedThisChunk, tokenCount: hypothesis.ySequence.count,
+                    suppressedCount: hypothesis.suppressedTokens.count, score: hypothesis.score,
+                    lastToken: hypothesis.lastToken, word: boosting.word)
             // Use last emitted token for decoder context, or blank if starting
             var label = hypothesis.lastToken ?? config.tdtConfig.blankId
             let stateToUse = hypothesis.decState ?? decoderState
@@ -297,6 +365,9 @@ internal struct TdtDecoderV3: Sendable {
                 Self.applyEnglishBlocklist(
                     label: &label, score: &score,
                     topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
+            }
+            guard try boostDecision(label: &label, score: &score, decision: decision, stepStart: stepStart) else {
+                continue frames
             }
 
             // Map duration bin to actual frame count
@@ -386,6 +457,9 @@ internal struct TdtDecoderV3: Sendable {
                         label: &label, score: &score,
                         topKIds: ids, topKLogits: logits, vocabulary: vocab, blankId: blankId)
                 }
+                guard
+                    try boostDecision(label: &label, score: &score, decision: innerDecision, stepStart: stepStart)
+                else { continue frames }
 
                 duration = try TdtDurationMapping.mapDurationBin(
                     innerDecision.durationBin, durationBins: config.tdtConfig.durationBins)
@@ -411,7 +485,7 @@ internal struct TdtDecoderV3: Sendable {
                 // Check per-chunk token limit to prevent runaway decoding
                 tokensProcessedThisChunk += 1
                 if tokensProcessedThisChunk > config.tdtConfig.maxTokensPerChunk {
-                    break
+                    break frames
                 }
 
                 let emissionTimestamp = timeIndicesCurrentLabels + globalFrameOffset
@@ -430,6 +504,14 @@ internal struct TdtDecoderV3: Sendable {
                     hypothesis.suppressedTimestamps.append(emissionTimestamp)
                 }
                 hypothesis.lastToken = label  // Remember for next iteration
+                if boost != nil, let piece = vocabulary?[label] {
+                    let next = TdtWordBoost.advance(boosting.word, piece: piece)
+                    // Boosting resumes once the word decoded without it has ended.
+                    if next.startsWord, boosting.paused, boosting.pausedTokens > 0 { boosting.paused = false }
+                    boosting.word = next.word
+                    if boosting.attempt != nil { boosting.attemptTokens += 1 }
+                    if boosting.paused { boosting.pausedTokens += 1 }
+                }
 
                 // CRITICAL: Update decoder LSTM with the new token
                 // This updates the language model context for better predictions
@@ -468,6 +550,14 @@ internal struct TdtDecoderV3: Sendable {
 
             // Update activeMask for next iteration
             activeMask = timeIndices < effectiveSequenceLength
+            // The audio ended inside a boosted attempt: settle it as a new word would.
+            if !activeMask, let boost, let attempt = boosting.attempt {
+                guard boosting.attemptTokens > 0, boost.words.contains(boosting.word) else {
+                    restore(attempt)
+                    continue frames
+                }
+                boosting.attempt = nil
+            }
         }
 
         // ===== LAST CHUNK FINALIZATION =====
@@ -789,5 +879,44 @@ internal struct TdtDecoderV3: Sendable {
             throw ASRError.processingFailed(errorMessage)
         }
         return value
+    }
+}
+
+/// Where word boosting stands within one decode (see `TdtWordBoost`).
+private struct BoostProgress {
+    /// The word being spelled.
+    var word = ""
+    /// Where to go back to if the boosted attempt in progress spells no boosted word.
+    var attempt: BoostCheckpoint?
+    /// Tokens emitted since `attempt` began.
+    var attemptTokens = 0
+    /// Off while the word an undone attempt began is decoded again.
+    var paused = false
+    var pausedTokens = 0
+}
+
+/// The decoder's progress at the start of a step, for undoing a boosted attempt.
+private struct BoostCheckpoint {
+    let timeIndices: Int
+    let safeTimeIndices: Int
+    let activeMask: Bool
+    let timeIndicesCurrentLabels: Int
+    let lastEmissionTimestamp: Int
+    let emissionsAtThisTimestamp: Int
+    let tokensProcessedThisChunk: Int
+    let tokenCount: Int
+    let suppressedCount: Int
+    let score: Float
+    let lastToken: Int?
+    let word: String
+    var hypothesisState: TdtDecoderState?
+    var decoderState: TdtDecoderState?
+
+    /// With copies of the decoder states, which the decoder later changes in place.
+    func holding(hypothesisState: TdtDecoderState?, decoderState: TdtDecoderState) throws -> BoostCheckpoint {
+        var checkpoint = self
+        checkpoint.hypothesisState = try hypothesisState?.independentCopy()
+        checkpoint.decoderState = try decoderState.independentCopy()
+        return checkpoint
     }
 }
